@@ -1,0 +1,173 @@
+"""ServerApp for manual FedAvg orchestration."""
+
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+from typing import Dict, List
+
+import torch
+from flwr.app import ArrayRecord, ConfigRecord, Context, Message, RecordDict
+from flwr.serverapp import Grid, ServerApp
+
+from pytorchexample.model import CustomFashionModel
+
+
+def sample_clients(
+    node_ids: List[int],
+    fraction: float,
+    global_rng: random.Random,
+) -> List[int]:
+    """Sample a fraction of available clients."""
+    sample_size = max(1, int(len(node_ids) * fraction))
+    sample_size = min(sample_size, len(node_ids))
+    return global_rng.sample(node_ids, sample_size)
+
+
+def fedavg(
+    state_dicts: List[Dict[str, torch.Tensor]],
+    num_examples: List[int],
+) -> Dict[str, torch.Tensor]:
+    """Aggregate client model weights using FedAvg."""
+    total_examples = sum(num_examples)
+    aggregated_state_dict = {}
+
+    for key in state_dicts[0].keys():
+        weighted_sum = sum(
+            state_dict[key] * (num_examples[i] / total_examples)
+            for i, state_dict in enumerate(state_dicts)
+        )
+        aggregated_state_dict[key] = weighted_sum
+
+    return aggregated_state_dict
+
+
+def aggregate_metrics(
+    metrics: List[Dict[str, float]],
+    num_examples: List[int],
+) -> Dict[str, float]:
+    """Aggregate client metrics using weighted average."""
+    total_examples = sum(num_examples)
+    aggregated_metrics = {}
+
+    for key in metrics[0].keys():
+        if key == "num-examples":
+            continue
+
+        aggregated_metrics[key] = sum(
+            client_metrics[key] * (num_examples[i] / total_examples)
+            for i, client_metrics in enumerate(metrics)
+        )
+
+    return aggregated_metrics
+
+
+app = ServerApp()
+
+
+@app.main()
+def main(grid: Grid, context: Context) -> None:
+    """Run manual FedAvg training and evaluation rounds."""
+    run_config = context.run_config
+    num_rounds = int(run_config["num-server-rounds"])
+    fraction_train = float(run_config["fraction-train"])
+    fraction_evaluate = float(run_config["fraction-evaluate"])
+    local_epochs = int(run_config["local-epochs"])
+    learning_rate = float(run_config["learning-rate"])
+    batch_size = int(run_config["batch-size"])
+    seed = int(run_config["seed"])
+
+    torch.manual_seed(seed)
+    global_rng = random.Random(seed)
+
+    global_model = CustomFashionModel()
+    global_state_dict = global_model.state_dict()
+
+    results = []
+    node_ids = list(grid.get_node_ids())
+
+    for server_round in range(1, num_rounds + 1):
+        train_node_ids = sample_clients(node_ids, fraction_train, global_rng)
+        train_config = ConfigRecord(
+            {
+                "lr": learning_rate,
+                "local-epochs": local_epochs,
+                "batch-size": batch_size,
+            }
+        )
+
+        train_messages = [
+            Message(
+                content=RecordDict(
+                    {
+                        "arrays": ArrayRecord(global_state_dict),
+                        "config": train_config,
+                    }
+                ),
+                message_type="train",
+                dst_node_id=node_id,
+                group_id=str(server_round),
+            )
+            for node_id in train_node_ids
+        ]
+
+        train_replies = list(grid.send_and_receive(train_messages))
+
+        client_state_dicts = []
+        train_metrics = []
+        train_num_examples = []
+
+        for reply in train_replies:
+            client_state_dicts.append(reply.content["arrays"].to_torch_state_dict())
+            metrics = dict(reply.content["metrics"])
+            train_metrics.append(metrics)
+            train_num_examples.append(int(metrics["num-examples"]))
+
+        global_state_dict = fedavg(client_state_dicts, train_num_examples)
+        aggregated_train_metrics = aggregate_metrics(train_metrics, train_num_examples)
+
+        eval_node_ids = sample_clients(node_ids, fraction_evaluate, global_rng)
+        eval_messages = [
+            Message(
+                content=RecordDict({"arrays": ArrayRecord(global_state_dict)}),
+                message_type="evaluate",
+                dst_node_id=node_id,
+                group_id=str(server_round),
+            )
+            for node_id in eval_node_ids
+        ]
+
+        eval_replies = list(grid.send_and_receive(eval_messages))
+        eval_metrics = []
+        eval_num_examples = []
+
+        for reply in eval_replies:
+            metrics = dict(reply.content["metrics"])
+            eval_metrics.append(metrics)
+            eval_num_examples.append(int(metrics["num-examples"]))
+
+        aggregated_eval_metrics = aggregate_metrics(eval_metrics, eval_num_examples)
+
+        round_result = {
+            "round": server_round,
+            "num_train_clients": len(train_node_ids),
+            "train_loss": aggregated_train_metrics.get("train_loss"),
+            "train_acc": aggregated_train_metrics.get("train_acc"),
+            "fed_eval_loss": aggregated_eval_metrics.get("eval_loss"),
+            "fed_eval_acc": aggregated_eval_metrics.get("eval_acc"),
+        }
+        results.append(round_result)
+        print(
+            f"Round {server_round}: "
+            f"train_loss={round_result['train_loss']:.4f}, "
+            f"train_acc={round_result['train_acc']:.4f}, "
+            f"eval_loss={round_result['fed_eval_loss']:.4f}, "
+            f"eval_acc={round_result['fed_eval_acc']:.4f}"
+        )
+
+    results_dir = Path("results")
+    results_dir.mkdir(exist_ok=True)
+    results_file = results_dir / f"{context.run_id}.json"
+    results_file.write_text(json.dumps(results, indent=2))
+    print(f"Saved results to {results_file}")

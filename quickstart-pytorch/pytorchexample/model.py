@@ -76,6 +76,7 @@ class CustomFashionModel(nn.Module):
         optimizer: torch.optim.Optimizer,
         device: torch.device,
     ) -> Tuple[float, float]:
+        """Train on one mini-batch only, used for FedSGD."""
         self.train()
         self.to(device)
 

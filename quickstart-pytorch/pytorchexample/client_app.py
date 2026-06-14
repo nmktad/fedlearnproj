@@ -34,6 +34,8 @@ def train(msg: Message, context: Context) -> Message:
     train_loader, _ = load_client_data(partition_id, data_dir, batch_size)
 
     criterion = torch.nn.CrossEntropyLoss()
+
+    # Choose the local optimizer from the run configuration.
     if client_optimizer == "sgd":
         optimizer = torch.optim.SGD(model.parameters(), lr=learning_rate, momentum=0.9)
     elif client_optimizer == "adam":
@@ -44,6 +46,7 @@ def train(msg: Message, context: Context) -> Message:
     train_loss = 0.0
     train_acc = 0.0
 
+    # FedAvg trains for local epochs; FedSGD performs one mini-batch step.
     if client_algorithm == "fedavg":
         for _ in range(local_epochs):
             train_loss, train_acc = model.train_epoch(

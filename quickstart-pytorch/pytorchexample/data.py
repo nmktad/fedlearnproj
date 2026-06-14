@@ -35,6 +35,7 @@ def generate_distributed_datasets(k: int, alpha: float, save_dir: str) -> None:
         class_indices = np.where(labels == class_id)[0]
         rng.shuffle(class_indices)
 
+        # Split each class across clients using Dirichlet proportions.
         proportions = rng.dirichlet(np.full(k, alpha))
         split_points = (np.cumsum(proportions)[:-1] * len(class_indices)).astype(int)
         class_splits = np.split(class_indices, split_points)
@@ -67,6 +68,7 @@ def load_client_data(cid: int, data_dir: str, batch_size: int) -> tuple[DataLoad
     data = torch.load(client_file)
     dataset = TensorDataset(data["x"], data["y"])
 
+    # Each client keeps part of its local data for validation.
     val_size = max(1, int(0.2 * len(dataset)))
     train_size = len(dataset) - val_size
     train_dataset, val_dataset = random_split(

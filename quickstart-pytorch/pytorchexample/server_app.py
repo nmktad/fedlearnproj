@@ -34,6 +34,7 @@ def fedavg(
     aggregated_state_dict = {}
 
     for key in state_dicts[0].keys():
+        # Weight each client's model by its number of local examples.
         weighted_sum = sum(
             state_dict[key] * (num_examples[i] / total_examples)
             for i, state_dict in enumerate(state_dicts)
@@ -88,6 +89,7 @@ def main(grid: Grid, context: Context) -> None:
     node_ids = list(grid.get_node_ids())
 
     for server_round in range(1, num_rounds + 1):
+        # Send the current global model to the sampled training clients.
         train_node_ids = sample_clients(node_ids, fraction_train, global_rng)
         train_config = ConfigRecord(
             {
@@ -127,6 +129,7 @@ def main(grid: Grid, context: Context) -> None:
         global_state_dict = fedavg(client_state_dicts, train_num_examples)
         aggregated_train_metrics = aggregate_metrics(train_metrics, train_num_examples)
 
+        # Evaluate the updated global model on sampled validation clients.
         eval_node_ids = sample_clients(node_ids, fraction_evaluate, global_rng)
         eval_messages = [
             Message(

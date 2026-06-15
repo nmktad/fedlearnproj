@@ -76,14 +76,20 @@ def main(grid: Grid, context: Context) -> None:
     fraction_evaluate = float(run_config["fraction-evaluate"])
     local_epochs = int(run_config["local-epochs"])
     learning_rate = float(run_config["learning-rate"])
+    fedprox_mu = float(run_config["fedprox-mu"])
     batch_size = int(run_config["batch-size"])
     seed = int(run_config["seed"])
+    client_algorithm = str(run_config["client-algorithm"])
 
     torch.manual_seed(seed)
     global_rng = random.Random(seed)
 
     global_model = CustomFashionModel()
     global_state_dict = global_model.state_dict()
+    global_control_variate = {
+        name: torch.zeros_like(param)
+        for name, param in global_model.named_parameters()
+    }
 
     results = []
     node_ids = list(grid.get_node_ids())
@@ -96,23 +102,27 @@ def main(grid: Grid, context: Context) -> None:
                 "lr": learning_rate,
                 "local-epochs": local_epochs,
                 "batch-size": batch_size,
+                "fedprox-mu": fedprox_mu,
             }
         )
 
-        train_messages = [
-            Message(
-                content=RecordDict(
-                    {
-                        "arrays": ArrayRecord(global_state_dict),
-                        "config": train_config,
-                    }
-                ),
-                message_type="train",
-                dst_node_id=node_id,
-                group_id=str(server_round),
+        train_messages = []
+        for node_id in train_node_ids:
+            train_content = {
+                "arrays": ArrayRecord(global_state_dict),
+                "config": train_config,
+            }
+            if client_algorithm == "scaffold":
+                train_content["control-variate"] = ArrayRecord(global_control_variate)
+
+            train_messages.append(
+                Message(
+                    content=RecordDict(train_content),
+                    message_type="train",
+                    dst_node_id=node_id,
+                    group_id=str(server_round),
+                )
             )
-            for node_id in train_node_ids
-        ]
 
         train_replies = list(grid.send_and_receive(train_messages))
 
@@ -121,6 +131,8 @@ def main(grid: Grid, context: Context) -> None:
         train_num_examples = []
 
         for reply in train_replies:
+            if not reply.has_content():
+                raise RuntimeError("A training client failed and returned no content.")
             client_state_dicts.append(reply.content["arrays"].to_torch_state_dict())
             metrics = dict(reply.content["metrics"])
             train_metrics.append(metrics)
@@ -128,6 +140,25 @@ def main(grid: Grid, context: Context) -> None:
 
         global_state_dict = fedavg(client_state_dicts, train_num_examples)
         aggregated_train_metrics = aggregate_metrics(train_metrics, train_num_examples)
+
+        if client_algorithm == "scaffold":
+            client_control_variates = [
+                reply.content["control-variate"].to_torch_state_dict()
+                for reply in train_replies
+            ]
+            total_clients = len(node_ids)
+            num_sampled = len(train_node_ids)
+            for key in global_control_variate:
+                mean_control_delta = torch.stack(
+                    [
+                        client_control_variate[key] - global_control_variate[key]
+                        for client_control_variate in client_control_variates
+                    ]
+                ).mean(dim=0)
+                global_control_variate[key] = (
+                    global_control_variate[key]
+                    + (num_sampled / total_clients) * mean_control_delta
+                )
 
         # Evaluate the updated global model on sampled validation clients.
         eval_node_ids = sample_clients(node_ids, fraction_evaluate, global_rng)
@@ -146,6 +177,8 @@ def main(grid: Grid, context: Context) -> None:
         eval_num_examples = []
 
         for reply in eval_replies:
+            if not reply.has_content():
+                raise RuntimeError("An evaluation client failed and returned no content.")
             metrics = dict(reply.content["metrics"])
             eval_metrics.append(metrics)
             eval_num_examples.append(int(metrics["num-examples"]))

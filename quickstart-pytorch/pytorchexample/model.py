@@ -43,6 +43,10 @@ class CustomFashionModel(nn.Module):
         criterion: nn.Module,
         optimizer: torch.optim.Optimizer,
         device: torch.device,
+        global_params: dict[str, torch.Tensor] | None = None,
+        fedprox_mu: float = 0.0,
+        scaffold_local_control_variate: dict[str, torch.Tensor] | None = None,
+        scaffold_global_control_variate: dict[str, torch.Tensor] | None = None,
     ) -> Tuple[float, float]:
         self.train()
         self.to(device)
@@ -58,7 +62,24 @@ class CustomFashionModel(nn.Module):
             optimizer.zero_grad()
             outputs = self(x)
             loss = criterion(outputs, y)
+
+            if global_params is not None and fedprox_mu > 0.0:
+                proximal_term = torch.tensor(0.0, device=device)
+                for name, param in self.named_parameters():
+                    proximal_term += torch.sum((param - global_params[name]) ** 2)
+                loss = loss + (fedprox_mu / 2.0) * proximal_term
+
             loss.backward()
+            if (
+                scaffold_local_control_variate is not None
+                and scaffold_global_control_variate is not None
+            ):
+                for name, param in self.named_parameters():
+                    if param.grad is not None:
+                        param.grad += (
+                            scaffold_global_control_variate[name]
+                            - scaffold_local_control_variate[name]
+                        )
             optimizer.step()
 
             total_loss += loss.item() * y.size(0)

@@ -27,16 +27,17 @@ serverapp = "pytorchexample.server_app:app"
 clientapp = "pytorchexample.client_app:app"
 
 [tool.flwr.app.config]
-num-server-rounds = 20
+fedprox-mu = 0.1
+num-server-rounds = 50
+local-epochs = 3
+learning-rate = 0.01
+batch-size = 64
+alpha-dirichlet = 0.01
 fraction-train = 1.0
-fraction-evaluate = 0.5
-local-epochs = 1
-learning-rate = 0.1
-batch-size = 32
+fraction-evaluate = 1
 seed = 42
 client-optimizer = "sgd"
 client-algorithm = "fedavg"
 num-clients = 50
-alpha-dirichlet = 0.1
 data-dir = "./.data"
 save-model = false

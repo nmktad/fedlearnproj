@@ -44,6 +44,59 @@ def fedavg(
     return aggregated_state_dict
 
 
+def fedmedian(state_dicts: List[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
+    """Aggregate client model weights using coordinate-wise median."""
+    aggregated_state_dict = {}
+
+    for key in state_dicts[0].keys():
+        stacked = torch.stack([state_dict[key] for state_dict in state_dicts])
+        aggregated_state_dict[key] = torch.median(stacked, dim=0).values
+
+    return aggregated_state_dict
+
+
+def krum(
+    state_dicts: List[Dict[str, torch.Tensor]],
+    num_malicious: int,
+) -> Dict[str, torch.Tensor]:
+    """Select the client update closest to the majority using Krum."""
+    num_updates = len(state_dicts)
+    closest_count = max(1, min(num_updates - 1, num_updates - num_malicious - 2))
+    flattened_updates = [
+        torch.cat([tensor.detach().cpu().flatten() for tensor in state_dict.values()])
+        for state_dict in state_dicts
+    ]
+
+    scores = []
+    for idx, update in enumerate(flattened_updates):
+        distances = [
+            torch.norm(update - other_update).item()
+            for other_idx, other_update in enumerate(flattened_updates)
+            if other_idx != idx
+        ]
+        scores.append(sum(sorted(distances)[:closest_count]))
+
+    selected_idx = min(range(num_updates), key=lambda idx: scores[idx])
+    return state_dicts[selected_idx]
+
+
+def aggregate_models(
+    strategy: str,
+    state_dicts: List[Dict[str, torch.Tensor]],
+    num_examples: List[int],
+    num_malicious: int,
+) -> Dict[str, torch.Tensor]:
+    """Dispatch to the configured aggregation strategy."""
+    if strategy == "fedavg":
+        return fedavg(state_dicts, num_examples)
+    if strategy == "fedmedian":
+        return fedmedian(state_dicts)
+    if strategy == "krum":
+        return krum(state_dicts, num_malicious)
+
+    raise ValueError(f"Unknown strategy: {strategy}")
+
+
 def aggregate_metrics(
     metrics: List[Dict[str, float]],
     num_examples: List[int],
@@ -78,6 +131,11 @@ def main(grid: Grid, context: Context) -> None:
     learning_rate = float(run_config["learning-rate"])
     batch_size = int(run_config["batch-size"])
     seed = int(run_config["seed"])
+    strategy = str(run_config["strategy"])
+    malicious_ratio = float(run_config["malicious-ratio"])
+    krum_f = int(run_config["krum-f"])
+    output_dir = str(run_config["output-dir"])
+    experiment_name = str(run_config["experiment-name"])
 
     torch.manual_seed(seed)
     global_rng = random.Random(seed)
@@ -126,7 +184,15 @@ def main(grid: Grid, context: Context) -> None:
             train_metrics.append(metrics)
             train_num_examples.append(int(metrics["num-examples"]))
 
-        global_state_dict = fedavg(client_state_dicts, train_num_examples)
+        suspected_malicious = krum_f
+        if suspected_malicious < 0:
+            suspected_malicious = int(len(train_node_ids) * malicious_ratio)
+        global_state_dict = aggregate_models(
+            strategy,
+            client_state_dicts,
+            train_num_examples,
+            suspected_malicious,
+        )
         aggregated_train_metrics = aggregate_metrics(train_metrics, train_num_examples)
 
         # Evaluate the updated global model on sampled validation clients.
@@ -154,7 +220,11 @@ def main(grid: Grid, context: Context) -> None:
 
         round_result = {
             "round": server_round,
+            "strategy": strategy,
             "num_train_clients": len(train_node_ids),
+            "malicious_ratio": malicious_ratio,
+            "attack_type": str(run_config["attack-type"]),
+            "malicious_train_fraction": aggregated_train_metrics.get("is_malicious"),
             "train_loss": aggregated_train_metrics.get("train_loss"),
             "train_acc": aggregated_train_metrics.get("train_acc"),
             "fed_eval_loss": aggregated_eval_metrics.get("eval_loss"),
@@ -169,8 +239,9 @@ def main(grid: Grid, context: Context) -> None:
             f"eval_acc={round_result['fed_eval_acc']:.4f}"
         )
 
-    results_dir = Path("results")
-    results_dir.mkdir(exist_ok=True)
-    results_file = results_dir / f"{context.run_id}.json"
+    results_dir = Path(output_dir)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    results_name = experiment_name if experiment_name else str(context.run_id)
+    results_file = results_dir / f"{results_name}.json"
     results_file.write_text(json.dumps(results, indent=2))
     print(f"Saved results to {results_file}")

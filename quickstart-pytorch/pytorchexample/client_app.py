@@ -21,6 +21,9 @@ def train(msg: Message, context: Context) -> Message:
 
     model = CustomFashionModel()
     model.load_state_dict(msg.content["arrays"].to_torch_state_dict())
+    initial_state_dict = {
+        key: value.detach().clone() for key, value in model.state_dict().items()
+    }
     model.to(device)
 
     partition_id = int(context.node_config["partition-id"])
@@ -30,6 +33,13 @@ def train(msg: Message, context: Context) -> Message:
     learning_rate = float(msg.content["config"]["lr"])
     client_optimizer = str(context.run_config["client-optimizer"])
     client_algorithm = str(context.run_config["client-algorithm"])
+    malicious_ratio = float(context.run_config["malicious-ratio"])
+    attack_type = str(context.run_config["attack-type"])
+    model_poison_scale = float(context.run_config["model-poison-scale"])
+    num_clients = int(context.run_config["num-clients"])
+    num_malicious = int(num_clients * malicious_ratio)
+    is_malicious = partition_id < num_malicious
+    poison_labels = is_malicious and attack_type == "data"
 
     train_loader, _ = load_client_data(partition_id, data_dir, batch_size)
 
@@ -54,6 +64,7 @@ def train(msg: Message, context: Context) -> Message:
                 criterion,
                 optimizer,
                 device,
+                poison_labels=poison_labels,
             )
     elif client_algorithm == "fedsgd":
         train_loss, train_acc = model.train_one_step(
@@ -61,14 +72,25 @@ def train(msg: Message, context: Context) -> Message:
             criterion,
             optimizer,
             device,
+            poison_labels=poison_labels,
         )
     else:
         raise ValueError(f"Unknown client algorithm: {client_algorithm}")
+
+    if is_malicious and attack_type == "model":
+        poisoned_state_dict = {}
+        for key, value in model.state_dict().items():
+            update = value.detach().cpu() - initial_state_dict[key].cpu()
+            poisoned_state_dict[key] = initial_state_dict[key].cpu() + model_poison_scale * update
+        model.load_state_dict(poisoned_state_dict)
+    elif attack_type not in {"none", "data", "model"}:
+        raise ValueError(f"Unknown attack type: {attack_type}")
 
     metrics = {
         "train_loss": train_loss,
         "train_acc": train_acc,
         "num-examples": len(train_loader.dataset),
+        "is_malicious": float(is_malicious),
     }
 
     content = RecordDict(

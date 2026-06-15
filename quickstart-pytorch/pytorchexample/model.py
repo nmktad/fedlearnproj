@@ -43,6 +43,7 @@ class CustomFashionModel(nn.Module):
         criterion: nn.Module,
         optimizer: torch.optim.Optimizer,
         device: torch.device,
+        poison_labels: bool = False,
     ) -> Tuple[float, float]:
         self.train()
         self.to(device)
@@ -54,10 +55,11 @@ class CustomFashionModel(nn.Module):
         for x, y in train_loader:
             x = x.to(device)
             y = y.to(device)
+            loss_labels = 9 - y if poison_labels else y
 
             optimizer.zero_grad()
             outputs = self(x)
-            loss = criterion(outputs, y)
+            loss = criterion(outputs, loss_labels)
             loss.backward()
             optimizer.step()
 
@@ -75,6 +77,7 @@ class CustomFashionModel(nn.Module):
         criterion: nn.Module,
         optimizer: torch.optim.Optimizer,
         device: torch.device,
+        poison_labels: bool = False,
     ) -> Tuple[float, float]:
         """Train on one mini-batch only, used for FedSGD."""
         self.train()
@@ -83,10 +86,11 @@ class CustomFashionModel(nn.Module):
         x, y = next(iter(train_loader))
         x = x.to(device)
         y = y.to(device)
+        loss_labels = 9 - y if poison_labels else y
 
         optimizer.zero_grad()
         outputs = self(x)
-        loss = criterion(outputs, y)
+        loss = criterion(outputs, loss_labels)
         loss.backward()
         optimizer.step()
 
